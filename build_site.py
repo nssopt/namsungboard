@@ -63,6 +63,7 @@ def main():
     page = re.sub(r'<meta name="claude:search"[^>]*>', '<meta name="robots" content="noindex,nofollow">', page)
     with open(os.path.join(SITE, 'index.html'), 'w', encoding='utf-8') as f:
         f.write(page)
+    shutil.copy(os.path.join(HERE, 'login.jpg'), SITE)                # 비밀번호 화면 배경
     board.save_json(os.path.join(SITE, 'data.json'), seal(key, db))
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     load = lambda n: board.load_json(os.path.join(board.DATA, n), {})
