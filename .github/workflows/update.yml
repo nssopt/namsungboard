@@ -1,0 +1,64 @@
+name: update
+
+on:
+  schedule:
+    - cron: "4-59/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TZ: Asia/Seoul
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet "cryptography>=43"
+      - name: Load state
+        run: |
+          set +e
+          git ls-remote --exit-code --heads "https://github.com/$GITHUB_REPOSITORY.git" state > /dev/null
+          rc=$?
+          set -e
+          if [ $rc -eq 0 ]; then
+            git clone --quiet --depth 1 --branch state "https://github.com/$GITHUB_REPOSITORY.git" state
+            rm -rf state/.git
+          elif [ $rc -ne 2 ]; then
+            exit 1
+          fi
+      - name: Collect
+        env:
+          SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+          BOARD_SETTING: ${{ secrets.BOARD_SETTING }}
+        run: python build_site.py
+      - name: Save state
+        run: |
+          cd state
+          git init -q -b state
+          git add state.json
+          git -c user.name=board-bot -c user.email=board-bot@users.noreply.github.com commit -q -m state
+          git push -q --force "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" HEAD:state
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
