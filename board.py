@@ -565,6 +565,81 @@ EMPTY = {'신선대·감만': e_bptc, 'HJNC': e_hjnc, '한진신항': e_hjit, '�
          '허치슨 광양': e_simple('허치슨 광양', 'https://info.kitl.com/jsp/T05/banchul_allow.jsp', [1, 2, 3, 4, None, None, None])}
 
 
+# ------------------------------------------------------------------ 선사 e-service 의 항구별 ETB (로그인 없이 공개된 선박별 스케줄)
+CARRIER = {'남성': 'https://ebiz.namsung.co.kr', '동영': 'https://ebiz.pcsline.co.kr'}
+CAR_TERM = {'K03': '신선대', 'BIT': '감만', 'HBT': '허치슨', 'K86': 'HJNC', 'KUN': 'UNCT', 'KUJ': '정일', 'IHN': '한진신항', 'KSN': '선광신항',
+            'KE1': 'E1CT', 'PCT': 'PCTC', 'K80': 'GCT', 'K31': 'GWCT', 'KIT': '허치슨 광양'}
+CAR_ETC = {'ICT': ('인천', 'ICT'), 'PNC': ('평택', 'PNCT'), 'KDS': ('대산', '대산')}
+
+
+def carrier(w, site, ships, a, b):
+    """{모선명: [기항 ...]} 한 척의 a~b 사이 국내 기항만"""
+    base, uno = CARRIER[site], 'UIE0225'
+    w.raw(base + '/')
+    try:
+        w.raw(base + '/main/hom/init', js={'dma_search': {}})
+    except urllib.error.HTTPError:
+        pass
+    ask = lambda path, **k: w.json(base + '/sch/' + path, js={'dma_search': dict(uiNo=uno, **k)})
+    codes = {}
+    for v in ask('selectVslList')['dlt_vsl']:
+        codes.setdefault(re.sub(r'\s+', ' ', v['VSLDES']).strip().upper(), []).append(v['VSLCOD'])
+    if not codes:
+        raise ValueError('선박 목록이 비어 있음')
+    day = lambda d: d.strftime('%Y%m%d')
+    tm = lambda r, k: when(re.sub(r'(\d{4})(\d\d)(\d\d)(\d\d)(\d\d).*', r'\1-\2-\3 \4:\5', (r.get(k + 'T') or '') + (r.get(k + 'H') or '')))
+
+    def one(ship):
+        calls = {}
+        for code in codes.get(ship, []):
+            for y in ask('selectVoyList', vsl=code).get('dlt_voy') or []:
+                if not (y.get('ETD', '') <= day(b) and (y.get('ETA') or '9') >= day(a)):
+                    continue
+                for r in ask('selectVslSch', vsl=code, voy=y['VOYD'], vslvoy=code + y['VOYD']).get('dlt_result') or []:
+                    etb, etd = tm(r, 'CEB') or tm(r, 'CEA'), tm(r, 'CED')
+                    term = CAR_TERM.get(r.get('TMNL'))
+                    if not (r.get('PORT') or '').startswith('KR') or not etb or not a <= etb <= b:
+                        continue
+                    reg, name = (REG[term], term) if term else CAR_ETC.get(r['TMNL'], ('', (r.get('TDES') or r['TMNL']).strip()[:20]))
+                    if any(k[0] == name and abs(k[1] - etb) < dt.timedelta(hours=6) for k in calls):
+                        continue                                  # 앞뒤 항차 양쪽에 같은 기항이 들어 있다
+                    calls[name, etb] = dict(reg=reg, term=name, etb=fmt(etb), atb=fmt(tm(r, 'AEB')), skip=etb == etd)
+        return sorted(calls.values(), key=lambda c: c['etb'])
+    with ThreadPoolExecutor(4) as pool:
+        return dict(zip(ships, pool.map(one, ships)))
+
+
+def carriers(rows, cache, t):
+    """화면에 보이는 기간의 모선만 조회해 터미널 일정과 짝짓는다."""
+    a, b = t - dt.timedelta(days=3), t + dt.timedelta(days=9)
+    near = [r for r in rows if r['etd'] >= t - dt.timedelta(days=1) and r['eta'] <= t + dt.timedelta(days=8)]
+    dy = {r['ship'] for r in near if r['line'] == 'DYS'}
+    want = {'동영': sorted(dy), '남성': sorted({r['ship'] for r in near} - dy)}
+    out = {}
+    with ThreadPoolExecutor(2) as pool:
+        jobs = {n: pool.submit(attempt, carrier, n, L, a, b) for n, L in want.items() if L}
+        for n, j in jobs.items():
+            got, err = j.result()
+            if err:
+                log(f'  선사 일정 실패 {n}: {err}')
+            else:
+                cache['선사 ' + n] = dict(t=fmt(t), ships=got)
+            old = cache.get('선사 ' + n) or dict(t=None, ships={})
+            for ship in want[n]:
+                out[ship] = dict(site=n, t=old['t'], ok=not err, calls=[dict(c) for c in old['ships'].get(ship, [])])
+    for ship, v in out.items():                                   # 같은 터미널끼리, 남으면 같은 항구끼리 가까운 순서로
+        mine = [r for r in rows if r['ship'] == ship and r['eta'] >= a]
+        used = set()
+        for key, limit in (('term', 5), ('reg', 3)):
+            pair = sorted((abs(when(c['etb']) - r['eta']), i, k) for i, c in enumerate(v['calls']) for k, r in enumerate(mine)
+                          if c[key] == (r['term'] if key == 'term' else REG[r['term']]) and (not c['skip'] or r.get('skip')))
+            for gap, i, k in pair:
+                if gap <= dt.timedelta(days=limit) and 'voy' not in v['calls'][i] and k not in used:
+                    used.add(k)
+                    v['calls'][i].update(voy=mine[k]['voy'], tt=mine[k]['term'], eta=fmt(mine[k]['eta']))
+    return out
+
+
 # ------------------------------------------------------------------ 엑셀(Proforma) 읽기
 def read_xlsx(path):
     N = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
@@ -756,6 +831,8 @@ def _collect():
                 mine = [r for r in old['rows'] if r['term'] == term]
                 empty += [dict(r, t=old['t'], ok=not err) for r in mine or [stock(term, '-', [0] * 7)]]
 
+    car = carriers(rows, cache, t)
+
     hist = load_json(os.path.join(DATA, 'history.json'), {})
     update_history(hist, rows, ok_terms, t)
 
@@ -773,7 +850,7 @@ def _collect():
             gc = (snct or {}).get(r['voy']) if r['term'] == '선광신항' else None
             if gc or r.get('qc'):
                 plan.append(out(r, gc=gc or [], n=None if gc else r['qc']))
-    db = dict(t=fmt(t), every=cfg.get('갱신간격_분', 10), excel=excel, status=status, work=working, plan=plan, empty=empty,
+    db = dict(t=fmt(t), every=cfg.get('갱신간격_분', 10), excel=excel, status=status, work=working, plan=plan, empty=empty, car=car,
               rows=[out(r, n=r.get('qc'), gc=(snct or {}).get(r['voy']) if r['term'] == '선광신항' else None) for r in rows],
               routes=routes, hist=[h for h in hist.values()])
     save_json(os.path.join(DATA, 'cache.json'), cache)
